@@ -33,7 +33,7 @@ The game rules (`client/rules.js`) did not change. In the `after` version the se
 
    > Make this game online multiplayer on Edgegap. Use the Edgegap MCP and its edgegap-threejs skill. Keep the solo mode, add a Find Match button. Ask me before you create anything in my Edgegap account.
 
-The agent loads the [`edgegap-threejs`](https://github.com/edgegap/llm-agent-skills) skill through the MCP and follows it: a Node.js server per match, Find Match with the Edgegap JS SDK, a Dockerfile, a matchmaker config and tests. You do the account steps it can't: adding the registry login to the app version and creating the matchmaker in the dashboard.
+The agent loads the [`edgegap-threejs`](https://github.com/edgegap/llm-agent-skills) skill through the MCP and follows it: a Node.js server per match, Find Match with the Edgegap JS SDK, a Dockerfile, a matchmaker config and tests. The account steps (registry, app version, matchmaker) are Edgegap API calls too: [`scripts/edgegap-setup.mjs`](scripts/edgegap-setup.mjs) in this repo does all of them, and the agent can use the same calls through the MCP.
 
 ## How it works
 
@@ -89,9 +89,83 @@ MM_URL=https://<matchmaker>.edgegap.net MM_TOKEN=<matchmaker auth token> node te
 - `parity.sh`: the server image run the way Edgegap runs it (injected variables, a random outside port, two servers on one host, secrets in logs, SIGTERM, self-stop). Build the image first with `docker build --platform linux/amd64 -f server/Dockerfile -t thin-ice-tussle:dev .`
 - `e2e.mjs`: two headless players go through the real matchmaker, play a whole match on Edgegap and check the server stopped itself. `SERVER_URL=wss://...` tests one deployment without the matchmaker.
 
+## Run it on your own Edgegap account
+
+The online mode needs a server image, an app version and a matchmaker in your account. One script sets all of it up with the Edgegap API (v3): it creates your container registry if needed, pushes the image with short-lived credentials (deleted after the push), creates the app and a version named with a UTC timestamp, creates and starts a matchmaker from [`matchmaker/floe.json`](matchmaker/floe.json) and prints its URL and token. It needs Node.js 22 and Docker. Create an [API token](https://app.edgegap.com) (Account > API tokens), then:
+
+```bash
+export EDGEGAP_API_TOKEN="token <your API token>"
+```
+
+```bash
+node scripts/edgegap-setup.mjs --origin https://<user>.github.io
+```
+
+PowerShell: `$env:EDGEGAP_API_TOKEN = "token <your API token>"`, then the same `node` command. `--origin` adds the origin that serves your page to the matchmaker's `allowed_cors_origins` (`http://localhost:8081` and `https://edgegap.github.io` are already there). The script is idempotent: it reuses the registry, the app and a matchmaker with the same `--name` (default `thin-ice-tussle`). `--app`, `--version` and `--skip-image` are in the script header; `--delete` stops and removes the matchmaker. The free tier runs up to 3 matchmakers per organization.
+
+Then copy the printed URL and token into `client/config.js` (or `client/config.local.js`, which is git-ignored) and serve `client/` as in "Run it locally". **Find match** now starts a server on Edgegap; the token is the matchmaker's client token, not your Edgegap API token. The server stops itself when the match ends or everyone has left. To check the whole path, run `MM_URL=<url> MM_TOKEN=<token> node tests/e2e.mjs floe 2`. The profile is called `floe`; a matchmaker that holds several games can use another profile name, which the page reads from `profile` in `client/config.js` or `?profile=<name>`.
+
+### The same steps with curl
+
+`$EDGEGAP_API_TOKEN` holds `token <your API token>`; `<tag>` is a UTC timestamp such as `20261217-1530`.
+
+1. **Registry** (idempotent, no body; returns `registry_host` and `project`):
+
+   ```bash
+   curl -X POST https://api.edgegap.com/v3/container-registry -H "Authorization: $EDGEGAP_API_TOKEN"
+   ```
+
+2. **Short-lived credentials** (returns `id`, `username`, `secret`), then log in, build, push, and delete them:
+
+   ```bash
+   curl -X POST https://api.edgegap.com/v3/container-registry/short-lived-credentials -H "Authorization: $EDGEGAP_API_TOKEN" -H "Content-Type: application/json" -d '{"label":"thin-ice-tussle"}'
+   ```
+
+   ```bash
+   echo "<secret>" | docker login registry.edgegap.com --username "<username>" --password-stdin
+   ```
+
+   ```bash
+   docker build --platform linux/amd64 -f server/Dockerfile -t registry.edgegap.com/<project>/thin-ice-tussle:<tag> .
+   ```
+
+   ```bash
+   docker push registry.edgegap.com/<project>/thin-ice-tussle:<tag>
+   ```
+
+   ```bash
+   curl -X DELETE https://api.edgegap.com/v3/container-registry/short-lived-credentials/<id> -H "Authorization: $EDGEGAP_API_TOKEN"
+   ```
+
+3. **App and version**: 256 CPU units, 512 MB, one port `7777` named `gameport` with protocol WS and TLS Upgrade on, max duration 30 minutes:
+
+   ```bash
+   curl -X POST https://api.edgegap.com/v1/app -H "Authorization: $EDGEGAP_API_TOKEN" -H "Content-Type: application/json" -d '{"name":"thin-ice-tussle","is_active":true,"image":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="}'
+   ```
+
+   ```bash
+   curl -X POST https://api.edgegap.com/v1/app/thin-ice-tussle/version -H "Authorization: $EDGEGAP_API_TOKEN" -H "Content-Type: application/json" -d '{"name":"<tag>","is_active":true,"docker_repository":"registry.edgegap.com","registry_profile":"Edgegap","docker_image":"<project>/thin-ice-tussle","docker_tag":"<tag>","req_cpu":256,"req_memory":512,"req_video":0,"max_duration":30,"restart_policy":"never","ports":[{"name":"gameport","port":7777,"protocol":"WS","to_check":true,"tls_upgrade":true}]}'
+   ```
+
+4. **Matchmaker**: set `profiles.floe.application.version` in `matchmaker/floe.json` to `<tag>` (and add your page's origin to `allowed_cors_origins`), then create the instance with that file as `config`, start it, and read its URL and token:
+
+   ```bash
+   curl -X POST https://api.edgegap.com/v3/managed-services/matchmaking/instances -H "Authorization: $EDGEGAP_API_TOKEN" -H "Content-Type: application/json" -d '{"name":"thin-ice-tussle","config":<contents of matchmaker/floe.json>,"tier":"free","location":null,"service_version":"3.3.3"}'
+   ```
+
+   ```bash
+   curl -X POST https://api.edgegap.com/v3/managed-services/matchmaking/instances/<id>/start -H "Authorization: $EDGEGAP_API_TOKEN"
+   ```
+
+   ```bash
+   curl https://api.edgegap.com/v3/managed-services/matchmaking/instances/<id>/access -H "Authorization: $EDGEGAP_API_TOKEN"
+   ```
+
+Prefer the dashboard? Container Registry, Applications and Matchmakers there offer the same steps.
+
 ## Ship a new server build
 
-Pushing to `main` builds the image and pushes it to the Edgegap Container Registry with a UTC timestamp tag (`.github/workflows/server-image.yml`; secrets `EDGEGAP_REGISTRY_USERNAME`, `EDGEGAP_REGISTRY_TOKEN`, variable `EDGEGAP_REGISTRY_PROJECT`). Point the app version at the new tag (dashboard, the MCP's `edgegap_update_app_version`, or [edgegap/deploy-action](https://github.com/edgegap/deploy-action)); running matches keep the old build. Changes under `client/` publish to GitHub Pages (`.github/workflows/pages.yml`).
+Pushing to `main` builds the image and pushes it to the Edgegap Container Registry with a UTC timestamp tag (`.github/workflows/server-image.yml`; secret `EDGEGAP_API_TOKEN`, which the workflow uses to get short-lived registry credentials from the API). Point the app version at the new tag (`POST /v1/app/<app>/version`, the MCP's `edgegap_create_app_version`, or [edgegap/deploy-action](https://github.com/edgegap/deploy-action)); running matches keep the old build. Changes under `client/` publish to GitHub Pages (`.github/workflows/pages.yml`).
 
 ## Questions
 
